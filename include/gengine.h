@@ -24,6 +24,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <gizmos.h>
+#include <stdio.h>
 #define GENGINE_SCENE_NAME_MAX_LENGTH 23
 
 #include <gengine_types.h>
@@ -52,6 +53,9 @@ GEngineSystemID GEngineRegisterSubSystem(
    	    void (*FrameStart)(void),
     	void (*systemCallback)(GameObjectID, void**),
 		void (*FrameEnd)(void),
+
+		void (*Serialize)(GEngineBinaryStream stream),
+		void (*Deserialize)(GEngineBinaryStream stream),
 
 		enum GEngineSystemType type, bool runOnPause, int componentCount, ...);
 

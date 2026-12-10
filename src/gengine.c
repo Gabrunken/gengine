@@ -3,6 +3,8 @@
 #include "gengine_types.h"
 #include "raylib.h"
 #include "raymath.h"
+#include "utils/streambuffer.h"
+#include "utils/binary_adapter.h"
 #include <gengine.h>
 
 #include <gecs.h>
@@ -40,12 +42,28 @@ typedef struct
 	GEngineSystemID system;
 	void (*FrameEnd)(void);
 
+	void (*Serialize)(GEngineBinaryStream stream);
+	void (*Deserialize)(GEngineBinaryStream stream);
+
 	enum GEngineSystemType type;
 } GEngineSubSystem;
+
+typedef struct GEngineSubSystemRuntimeData
+{
+	dyarray logicSubsystemsData;
+	dyarray physicsSubsystemsData;
+	dyarray renderSubsystemsData;
+
+	//Contains GEngineSystemID to map physical index of the above dyarrays, to the right System.
+	dyarray logicSubsystemsIDs;
+	dyarray physicsSubsystemsIDs;
+	dyarray renderSubsystemsIDs;
+} GEngineSubSystemRuntimeData;
 
 typedef struct GEngineScene
 {
 	GECSSnapshot snapshot;
+	GEngineSubSystemRuntimeData subsystemData;
 	char name[GENGINE_SCENE_NAME_MAX_LENGTH + 1];
 } GEngineScene;
 
@@ -90,9 +108,24 @@ typedef struct
 	} args;
 } GEngineGizmosCommand3D;
 
+
+typedef enum GEngineDelayedAction
+{
+	GENGINE_LOAD_SCENE,
+} GEngineDelayedActionType;
+
+typedef struct GEngineDelayedActionPayload
+{
+	GEngineDelayedActionType type;
+	union {
+		const GEngineScene* scene;
+	} payload;
+} GEngineDelayedActionPayload;
+
 typedef struct
 {
 	bool initialized;
+	//They all contain GEngineSubSystemInfo struct
 	dyarray logicSubsystems;
 	dyarray physicsSubsystems;
 	dyarray renderSubsystems;
@@ -100,6 +133,8 @@ typedef struct
 	//Contains a dyarray for each EventType
 	dyarray backEventQueues; //The current's frame events (write here)
 	dyarray frontEventQueues; //The previous' frame events (read here)
+
+	EventType delayedActionEventType;
 
 	dyarray gizmosRenderingCommandQueue2D;
 	dyarray gizmosRenderingCommandQueue3D;
@@ -172,6 +207,7 @@ GEnginePublicContext* GEngineInitialize(const char* windowTitle, unsigned short 
 		SpriteFrameStart,
 		SpriteSystem,
 		SpriteFrameEnd,
+		NULL, NULL,
 		GENGINE_SUBSYSTEM_TYPE_RENDER, true, 2,
 			_publicContext.defaultComponents.transform2D,
 			_publicContext.defaultComponents.sprite);
@@ -183,6 +219,7 @@ GEnginePublicContext* GEngineInitialize(const char* windowTitle, unsigned short 
 		AnimationPlayerFrameStart,
 		AnimationPlayerSystem,
 		AnimationPlayerFrameEnd,
+		NULL, NULL, //FOR NOW...
 		GENGINE_SUBSYSTEM_TYPE_LOGIC, false, 1,
 			_publicContext.defaultComponents.animationPlayer);
 
@@ -205,6 +242,12 @@ GEnginePublicContext* GEngineInitialize(const char* windowTitle, unsigned short 
 	_publicContext.defaultEventTypes.componentAttached = GEngineRegisterEventType(sizeof(ComponentAttachedEvent));
 	_publicContext.defaultEventTypes.componentDetached = GEngineRegisterEventType(sizeof(ComponentDetachedEvent));
 
+	_privateContext.delayedActionEventType = GEngineRegisterEventType(sizeof(GEngineDelayedActionPayload));
+	if (_privateContext.delayedActionEventType == GENGINE_INVALID_EVENT_TYPE) {
+		GENGINE_LOG_ERROR("failed to register an internal engine event type");
+		goto error;
+	}
+
 	GENGINE_LOG_NOTE("engine initialized");
 	return &_publicContext;
 
@@ -215,6 +258,8 @@ GEnginePublicContext* GEngineInitialize(const char* windowTitle, unsigned short 
 		DyArrayFree(&_privateContext.physicsSubsystems);
 	if (_privateContext.renderSubsystems.buf)
 		DyArrayFree(&_privateContext.renderSubsystems);
+
+	//Gabrie... e gli altri buffer dentro _privateContext non li liberi?
 
 	GENGINE_LOG_ERROR("Failed to allocate memory for the system");
 	return NULL;
@@ -249,6 +294,9 @@ GEngineSystemID GEngineRegisterSubSystem(
       	void (*systemCallback)(GameObjectID, void**),
 		void (*FrameEnd)(void),
 
+		void (*Serialize)(GEngineBinaryStream stream),
+		void (*Deserialize)(GEngineBinaryStream stream),
+
 		enum GEngineSystemType type, bool runOnPause, int componentCount, ...)
 {
 	if (!_privateContext.initialized) {
@@ -272,6 +320,8 @@ GEngineSystemID GEngineRegisterSubSystem(
 	systemInfo.subsystem.FrameStart = FrameStart;
 	systemInfo.subsystem.FrameEnd = FrameEnd;
 	systemInfo.subsystem.CleanUp = CleanUp;
+	systemInfo.subsystem.Serialize = Serialize;
+	systemInfo.subsystem.Deserialize = Deserialize;
 	systemInfo.type = type;
 	systemInfo.runOnPause = runOnPause;
 
@@ -285,7 +335,6 @@ GEngineSystemID GEngineRegisterSubSystem(
 		break;
 	case GENGINE_SUBSYSTEM_TYPE_PHYSICS:
 		DyArrayAddElement(&_privateContext.physicsSubsystems, &systemInfo);
-		break;
 		break;
 	default:
 		break;
@@ -360,6 +409,21 @@ void GEngineProcessFrame()
 	if (!_privateContext.gameStarted) {
 		GENGINE_LOG_MISUSE("game has not been started yet");
 		return;
+	}
+
+	//Run through each delayed action in the event queue, since events are always processed with 1 frame of delay.
+	dyarray delayedActions = GEngineGetEventQueue(_privateContext.delayedActionEventType);
+	for (size_t i = 0; i < delayedActions.elementCount; i++)
+	{
+		GEngineDelayedActionPayload* action = DyArrayGetElement(&delayedActions, i);
+		switch (action->type)
+		{
+			case GENGINE_LOAD_SCENE:
+				GEngineLoadScene(action->payload.scene);
+				break;
+			default:
+				break;
+		}
 	}
 
 	for (size_t i = 0; i < _privateContext.logicSubsystems.elementCount; i++) {
@@ -759,6 +823,10 @@ void _GEngineFlushGizmos()
 	DyArrayClear(&_privateContext.gizmosRenderingCommandQueue3D);
 }
 
+/*
+ * ===== GIZMOS END =====
+ */
+
 Rectangle GEngineGetCamera2DRect()
 {
 	//Should take enlarged bounding box to take rotation into account
@@ -848,17 +916,12 @@ const ComponentTypeInfo* GEngineGetComponentTypeInfo(GEngineComponentTypeID comp
 	return GECS_GetComponentTypeInfo(componentTypeID);
 }
 
-/*
- * WORK IN PROGRESS FROM HERE
- */
-
 GameObjectID GEngineCreateGameObject(const char* name)
 {
 	if (!_privateContext.initialized) {
 		GENGINE_LOG_MISUSE("engine is not yet initialized");
 		return (GameObjectID){0};
 	}
-
 
 	EntityID id = GECS_CreateEntity(name);
 	GameObjectID gmID = (GameObjectID){id.id, id.gen};
@@ -920,78 +983,6 @@ void* GEngineGetComponent(GameObjectID entity, GEngineComponentTypeID componentT
 	return GECS_GetComponent((EntityID){entity.id, entity.gen}, componentTypeID);
 }
 
-GEngineScene* GEngineSaveScene(const char* name)
-{
-	if (!_privateContext.initialized) {
-		GENGINE_LOG_MISUSE("engine is not yet initialized");
-		return NULL;
-	}
-
-	if (!name) {
-		GENGINE_LOG_MISUSE("name is NULL");
-		return NULL;
-	}
-
-	GEngineScene* scene = calloc(1, sizeof(GEngineScene));
-	if (!scene) {
-		GENGINE_LOG_ERROR("calloc failed");
-		return NULL;
-	}
-
-	scene->snapshot = GECS_MakeSnapshot();
-	if (!GECS_IsSnapshotValid(&scene->snapshot)) {
-		GENGINE_LOG_ERROR("failed to save scene");
-		return NULL;
-	}
-
-	strncpy(scene->name, name, GENGINE_SCENE_NAME_MAX_LENGTH + 1);
-
-	return scene;
-}
-
-void GEngineLoadScene(const GEngineScene* scene)
-{
-	if (!_privateContext.initialized) {
-		GENGINE_LOG_MISUSE("engine is not yet initialized");
-		return;
-	}
-
-	if (!scene) {
-		GENGINE_LOG_MISUSE("scene is NULL");
-		return;
-	}
-
-	if (!GECS_IsSnapshotValid(&scene->snapshot)) {
-		GENGINE_LOG_MISUSE("scene is not valid");
-		return;
-	}
-
-	GECS_LoadSnapshot(&scene->snapshot);
-}
-
-void GEngineFreeScene(GEngineScene** scene)
-{
-	if (!_privateContext.initialized) {
-		GENGINE_LOG_MISUSE("engine is not yet initialized");
-		return;
-	}
-
-	if (!scene || !(*scene)) {
-		GENGINE_LOG_MISUSE("scene is NULL");
-		return;
-	}
-
-	if (!GECS_IsSnapshotValid(&(*scene)->snapshot)) {
-		GENGINE_LOG_MISUSE("scene is not valid");
-		return;
-	}
-
-	GECS_FreeSnapshot(&(*scene)->snapshot);
-
-	free(*scene);
-	*scene = NULL;
-}
-
 const char* GEngineGetSceneName(GEngineScene* scene)
 {
 	if (!_privateContext.initialized) {
@@ -1022,6 +1013,271 @@ bool GEngineIsSceneValid(const GEngineScene* scene)
 	return GECS_IsSnapshotValid(&scene->snapshot);
 }
 
+bool GEngineGameStarted()
+{
+	return _privateContext.gameStarted;
+}
+
+/*
+ * WORK IN PROGRESS FROM HERE
+ */
+
+GEngineScene* GEngineSaveScene(const char* name)
+{
+	if (!_privateContext.initialized) {
+		GENGINE_LOG_MISUSE("engine is not yet initialized");
+		return NULL;
+	}
+
+	if (!name) {
+		GENGINE_LOG_MISUSE("name is NULL");
+		return NULL;
+	}
+
+	GEngineScene* scene = calloc(1, sizeof(GEngineScene));
+	if (!scene) {
+		GENGINE_LOG_ERROR("calloc failed");
+		return NULL;
+	}
+
+	scene->snapshot = GECS_MakeSnapshot();
+	if (!GECS_IsSnapshotValid(&scene->snapshot)) {
+		GENGINE_LOG_ERROR("failed to save scene");
+		free(scene);
+		return NULL;
+	}
+
+	strncpy(scene->name, name, GENGINE_SCENE_NAME_MAX_LENGTH);
+
+	//Subsystems
+
+	GEngineBinaryStream stream =
+		{
+			.ctx = NULL,
+			.read = StreamBufferReadAdapter,
+			.write = StreamBufferWriteAdapter,
+			.seek = StreamBufferSeekAdapter,
+			.tell = StreamBufferTellAdapter
+		};
+
+	DyArrayCreate(&scene->subsystemData.logicSubsystemsData, sizeof(GEngineStreamBuffer), 10);
+	DyArrayCreate(&scene->subsystemData.physicsSubsystemsData, sizeof(GEngineStreamBuffer), 10);
+	DyArrayCreate(&scene->subsystemData.renderSubsystemsData, sizeof(GEngineStreamBuffer), 10);
+
+	DyArrayCreate(&scene->subsystemData.logicSubsystemsIDs, sizeof(GEngineSystemID), 10);
+	DyArrayCreate(&scene->subsystemData.physicsSubsystemsIDs, sizeof(GEngineSystemID), 10);
+	DyArrayCreate(&scene->subsystemData.renderSubsystemsIDs, sizeof(GEngineSystemID), 10);
+
+	for (size_t i = 0; i < _privateContext.logicSubsystems.elementCount; i++)
+	{
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.logicSubsystems, i);
+		if (subsystemInfo->subsystem.Serialize == NULL) continue;
+
+		GEngineStreamBuffer streamBuffer;
+		GEngineCreateStreamBuffer(&streamBuffer, 1024);
+
+		stream.ctx = &streamBuffer;
+
+		subsystemInfo->subsystem.Serialize(stream);
+		streamBuffer.cursor = 0;
+
+		DyArrayAddElement(&scene->subsystemData.logicSubsystemsData, &streamBuffer);
+
+		//I'm lucky that the physical dyarray index corresponds to the GEngineSystemID that it represents.
+		GEngineSystemID id = (GEngineSystemID)i;
+		DyArrayAddElement(&scene->subsystemData.logicSubsystemsIDs, &id);
+	}
+
+	for (size_t i = 0; i < _privateContext.physicsSubsystems.elementCount; i++)
+	{
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.physicsSubsystems, i);
+		if (subsystemInfo->subsystem.Serialize == NULL) continue;
+
+		GEngineStreamBuffer streamBuffer;
+		GEngineCreateStreamBuffer(&streamBuffer, 1024);
+
+		stream.ctx = &streamBuffer;
+
+		subsystemInfo->subsystem.Serialize(stream);
+		streamBuffer.cursor = 0;
+
+		DyArrayAddElement(&scene->subsystemData.physicsSubsystemsData, &streamBuffer);
+
+		//I'm lucky that the physical dyarray index corresponds to the GEngineSystemID that it represents.
+		GEngineSystemID id = (GEngineSystemID)i;
+		DyArrayAddElement(&scene->subsystemData.physicsSubsystemsIDs, &id);
+	}
+
+	for (size_t i = 0; i < _privateContext.renderSubsystems.elementCount; i++)
+	{
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.renderSubsystems, i);
+		if (subsystemInfo->subsystem.Serialize == NULL) continue;
+
+		GEngineStreamBuffer streamBuffer;
+		GEngineCreateStreamBuffer(&streamBuffer, 1024);
+
+		stream.ctx = &streamBuffer;
+
+		subsystemInfo->subsystem.Serialize(stream);
+		streamBuffer.cursor = 0;
+
+		DyArrayAddElement(&scene->subsystemData.renderSubsystemsData, &streamBuffer);
+
+		//I'm lucky that the physical dyarray index corresponds to the GEngineSystemID that it represents.
+		GEngineSystemID id = (GEngineSystemID)i;
+		DyArrayAddElement(&scene->subsystemData.renderSubsystemsIDs, &id);
+	}
+
+	return scene;
+}
+
+void GEngineLoadScene(const GEngineScene* scene)
+{
+	if (!_privateContext.initialized) {
+		GENGINE_LOG_MISUSE("engine is not yet initialized");
+		return;
+	}
+
+	if (!scene) {
+		GENGINE_LOG_MISUSE("scene is NULL");
+		return;
+	}
+
+	if (!GECS_IsSnapshotValid(&scene->snapshot)) {
+		GENGINE_LOG_MISUSE("scene is not valid");
+		return;
+	}
+
+	if (GECS_IsExecutingSystem()) {
+		//Defer load to sync it with ECS snapshot loading.
+		GEngineDelayedActionPayload cmd = {.type = GENGINE_LOAD_SCENE, .payload.scene = scene};
+		return;
+	}
+
+	//Load instantly
+	GECS_LoadSnapshot(&scene->snapshot);
+
+	GEngineBinaryStream stream =
+		{
+			.ctx = NULL,
+			.read = StreamBufferReadAdapter,
+			.write = StreamBufferWriteAdapter,
+			.seek = StreamBufferSeekAdapter,
+			.tell = StreamBufferTellAdapter
+		};
+
+	for (size_t i = 0; i < scene->subsystemData.logicSubsystemsData.elementCount; i++)
+	{
+		GEngineSystemID* id = DyArrayGetElement((dyarray*)&scene->subsystemData.logicSubsystemsIDs, i);
+		if (*id >= _privateContext.logicSubsystems.elementCount) {
+		    GENGINE_LOG_ERROR("invalid subsystem ID in scene");
+		    continue;
+		}
+
+		GEngineStreamBuffer* streamBuffer = DyArrayGetElement((dyarray*)&scene->subsystemData.logicSubsystemsData, i);
+		stream.ctx = streamBuffer;
+
+		printf("%p\n", streamBuffer->buf);
+
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.logicSubsystems, *id);
+		if (subsystemInfo->subsystem.Deserialize == NULL) continue;
+
+		subsystemInfo->subsystem.Deserialize(stream);
+		streamBuffer->cursor = 0;
+	}
+
+	for (size_t i = 0; i < scene->subsystemData.physicsSubsystemsData.elementCount; i++)
+	{
+		GEngineSystemID* id = DyArrayGetElement((dyarray*)&scene->subsystemData.physicsSubsystemsIDs, i);
+		if (*id >= _privateContext.physicsSubsystems.elementCount) {
+		    GENGINE_LOG_ERROR("invalid subsystem ID in scene");
+		    continue;
+		}
+
+		GEngineStreamBuffer* streamBuffer = DyArrayGetElement((dyarray*)&scene->subsystemData.physicsSubsystemsData, i);
+		stream.ctx = streamBuffer;
+
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.physicsSubsystems, *id);
+		if (subsystemInfo->subsystem.Deserialize == NULL) continue;
+
+		subsystemInfo->subsystem.Deserialize(stream);
+		streamBuffer->cursor = 0;
+	}
+
+	for (size_t i = 0; i < scene->subsystemData.renderSubsystemsData.elementCount; i++)
+	{
+		GEngineSystemID* id = DyArrayGetElement((dyarray*)&scene->subsystemData.renderSubsystemsIDs, i);
+		if (*id >= _privateContext.renderSubsystems.elementCount) {
+		    GENGINE_LOG_ERROR("invalid subsystem ID in scene");
+		    continue;
+		}
+
+		GEngineStreamBuffer* streamBuffer = DyArrayGetElement((dyarray*)&scene->subsystemData.renderSubsystemsData, i);
+		stream.ctx = streamBuffer;
+
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.renderSubsystems, *id);
+		if (subsystemInfo->subsystem.Deserialize == NULL) continue;
+
+		subsystemInfo->subsystem.Deserialize(stream);
+		streamBuffer->cursor = 0;
+	}
+}
+
+void GEngineFreeScene(GEngineScene** scene)
+{
+	if (!_privateContext.initialized) {
+		GENGINE_LOG_MISUSE("engine is not yet initialized");
+		return;
+	}
+
+	if (!scene || !(*scene)) {
+		GENGINE_LOG_MISUSE("scene is NULL");
+		return;
+	}
+
+	if (!GECS_IsSnapshotValid(&(*scene)->snapshot)) {
+		GENGINE_LOG_MISUSE("scene is not valid");
+		return;
+	}
+
+	/* FREE Subsystems runtime info */
+
+	GEngineScene* scenePtr = *scene;
+
+	for (size_t i = 0; i < scenePtr->subsystemData.logicSubsystemsData.elementCount; i++)
+	{
+		GEngineStreamBuffer* streamBuffer = DyArrayGetElement(&scenePtr->subsystemData.logicSubsystemsData, i);
+		GEngineFreeStreamBuffer(streamBuffer);
+	}
+
+	DyArrayFree(&scenePtr->subsystemData.logicSubsystemsData);
+	DyArrayFree(&scenePtr->subsystemData.logicSubsystemsIDs);
+
+	for (size_t i = 0; i < scenePtr->subsystemData.physicsSubsystemsData.elementCount; i++)
+	{
+		GEngineStreamBuffer* streamBuffer = DyArrayGetElement(&scenePtr->subsystemData.physicsSubsystemsData, i);
+		GEngineFreeStreamBuffer(streamBuffer);
+	}
+
+	DyArrayFree(&scenePtr->subsystemData.physicsSubsystemsData);
+	DyArrayFree(&scenePtr->subsystemData.physicsSubsystemsIDs);
+
+	for (size_t i = 0; i < scenePtr->subsystemData.renderSubsystemsData.elementCount; i++)
+	{
+		GEngineStreamBuffer* streamBuffer = DyArrayGetElement(&scenePtr->subsystemData.renderSubsystemsData, i);
+		GEngineFreeStreamBuffer(streamBuffer);
+	}
+
+	DyArrayFree(&scenePtr->subsystemData.renderSubsystemsData);
+	DyArrayFree(&scenePtr->subsystemData.renderSubsystemsIDs);
+
+	//Free ECS data
+	GECS_FreeSnapshot(&(*scene)->snapshot);
+
+	free(*scene);
+	*scene = NULL;
+}
+
 void GEngineSaveSceneInDisk(const GEngineScene* scene, const char* filePath)
 {
 	if (!_privateContext.initialized) {
@@ -1039,24 +1295,54 @@ void GEngineSaveSceneInDisk(const GEngineScene* scene, const char* filePath)
 		return;
 	}
 
-	//Write name before
-	/*
+	GENGINE_LOG_ERROR("THIS FUNCTION IS NOT FULLY IMPLEMENTED, DON'T USE IT.");
+
+	//Save as .genginescene format (https://trello.com/c/lNrEYNmX/8-genginescene-format)
+
+	//Name
+	//Subsystems
+	//ECS
+
 	FILE* file = fopen(filePath, "wb");
 	if (!file) {
 		GENGINE_LOG_ERROR("failed to open or create file at path %s", filePath);
 		return;
 	}
 
+	//Name
+	uint8_t sceneNameLength = strlen(scene->name);
+	fwrite(&sceneNameLength, 1, 1, file);
 	fwrite(scene->name, 1, sizeof(scene->name), file);
 
-	fclose(file);
-	*/
+	//Subsystems
+	for (size_t i = 0; i < _privateContext.logicSubsystems.elementCount; i++)
+	{
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.logicSubsystems, i);
+		//subsystemInfo->subsystem.Serialize(file);
+	}
 
-	GECS_SaveSnapshotInDisk(&scene->snapshot, filePath);
+	for (size_t i = 0; i < _privateContext.physicsSubsystems.elementCount; i++)
+	{
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.physicsSubsystems, i);
+		//subsystemInfo->subsystem.Serialize(file);
+	}
+
+	for (size_t i = 0; i < _privateContext.renderSubsystems.elementCount; i++)
+	{
+		GEngineSubSystemInfo* subsystemInfo = DyArrayGetElement(&_privateContext.renderSubsystems, i);
+		//subsystemInfo->subsystem.Serialize(file);
+	}
+
+	//ECS
+	GECS_SaveSnapshotInDiskAlt(&scene->snapshot, file);
+
+	fclose(file);
 }
 
 void GEngineSaveCurrentSceneInDisk(const char* sceneName, const char* filePath)
 {
+	GENGINE_LOG_ERROR("THIS FUNCTION IS NOT FULLY IMPLEMENTED, DON'T USE IT.");
+
 	if (!_privateContext.initialized) {
 		GENGINE_LOG_MISUSE("engine is not yet initialized");
 		return;
@@ -1090,6 +1376,8 @@ void GEngineSaveCurrentSceneInDisk(const char* sceneName, const char* filePath)
 
 GEngineScene* GEngineMakeSceneFromDisk(const char* filePath)
 {
+	GENGINE_LOG_ERROR("THIS FUNCTION IS NOT FULLY IMPLEMENTED, DON'T USE IT.");
+
 	if (!_privateContext.initialized) {
 		GENGINE_LOG_MISUSE("engine is not yet initialized");
 		return NULL;
@@ -1125,6 +1413,8 @@ GEngineScene* GEngineMakeSceneFromDisk(const char* filePath)
 
 void GEngineLoadSceneFromDisk(const char* filePath)
 {
+	GENGINE_LOG_ERROR("THIS FUNCTION IS NOT FULLY IMPLEMENTED, DON'T USE IT.");
+
 	if (!_privateContext.initialized) {
 		GENGINE_LOG_MISUSE("engine is not yet initialized");
 		return;
@@ -1138,11 +1428,7 @@ void GEngineLoadSceneFromDisk(const char* filePath)
 	GECS_MakeAndLoadSnapshotFromDisk(filePath);
 }
 
-bool GEngineGameStarted()
-{
-	return _privateContext.gameStarted;
-}
-
+//Rotation isnt taken into account yet.
 Rectangle GEngineGetVisibleSpriteRectangle(SpriteComponent* spriteComponent, Transform2DComponent* transformComponent)
 {
 	if (!_privateContext.initialized) {

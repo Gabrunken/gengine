@@ -66,4 +66,13 @@ typedef struct
     } defaultEventTypes;
 } GEnginePublicContext;
 
+typedef struct GEngineBinaryStream
+{
+	void* ctx;
+	void (*write)(void* ctx, void* data, size_t size);
+	void (*read)(void* ctx, void* dest, size_t size);
+	void (*seek)(void* ctx, size_t pos);
+	size_t (*tell)(void* ctx);
+} GEngineBinaryStream;
+
 #endif
